@@ -1,62 +1,103 @@
 # AI Chat Exporter
 
-Chrome extension (MV3) to export and manage your AI chats across **ChatGPT**, **Claude** and **Gemini** — full history, artifacts, canvases, images, uploaded files and code-interpreter files, bundled into `.md`/`.json` or a zip.
+Chrome extension (MV3). Export and manage chats from ChatGPT, Claude, and
+Gemini. One popup detects the open site and shows that site's chats.
 
-One popup, auto-detected per site. No credentials stored: everything runs same-origin in the page you're already signed into.
+![ChatGPT popup](docs/screenshots/popup-chatgpt.png)
+![Claude popup](docs/screenshots/popup-claude.png)
+![Gemini popup](docs/screenshots/popup-gemini.png)
 
-## Install (unpacked)
+## Install
 
-1. `chrome://extensions` → Developer mode → Load unpacked → this folder
-2. Be signed into the site you want to export from, open it, click the icon
+1. Open `chrome://extensions`.
+2. Turn on Developer mode.
+3. Click **Load unpacked** and select this folder.
+4. Sign in to the site you want to export from, then click the icon.
 
-## What each provider does
+The extension stores no passwords. It calls each site from the page you are
+signed into, so the site accepts the calls as your own.
+
+## What each provider supports
 
 | | ChatGPT | Claude | Gemini |
 |---|---|---|---|
-| list all chats | ✅ (+ hidden project chats) | ✅ | ✅ (search-probe harvest) |
-| export `.md` | ✅ full tree, thinking blocks, citations, sources | ✅ full tree | ✅ DOM scrape |
-| export `.json` | ✅ raw backend JSON | ✅ raw JSON | ✅ structured |
-| artifacts | ✅ every canvas version replayed (regex engine), images, uploads, sandbox files | — (text blocks) | — (page text) |
-| delete | ✅ soft delete, 2-click confirm, 429 retry | ✅ | — |
-| list cache | ✅ 5 min, busted on delete/reload | ✅ 5 min | ✅ 5 min (scraped chat) |
+| List all chats | yes, plus chats hidden in projects | yes | yes |
+| Export `.md` | yes | yes | yes |
+| Export `.json` | yes | yes | yes |
+| Artifacts | canvases, images, uploads, code-interpreter files | text blocks | page text |
+| Delete chats | yes | yes | no |
+| List cache | 5 minutes | 5 minutes | 5 minutes |
 
-Gemini has no internal REST API. Listing drives the "Search chats" dialog: each probe query makes the app issue a signed `GEMINI_WEB_GRAPHQL/executeQuery` (searchHistory, pageSize 50, capped per query), which the provider refetches to harvest `{id, title, timestamp}` — empty + letter probes merge until coverage stops growing (found 56-70 chats live). Exporting a conversation soft-navigates to `/app/<id>`, scrolls the `.chat-history-scroll-container` in bounded bursts until the message count stops growing, then scrapes `user-query`/`model-response` elements; `code-block`s become fenced markdown with their language. The currently open chat skips navigation. All verified live against a signed-in session.
+Screenshots contain mock data only.
 
-## ChatGPT specifics (the deep one)
+## ChatGPT
 
-All calls go through the page's own session (`/api/auth/session` → accessToken → `/backend-api/...`), including the team `Chatgpt-Account-Id` header when a workspace is active. Logic ported from the current `pionxzh/chatgpt-exporter` userscript:
+Export pulls the full conversation tree from the internal API. Each canvas
+version is rebuilt from its edit history by a regex engine. Citations become
+links, charts become tables. Images, uploads, and code-interpreter files are
+downloaded and bundled into a zip.
 
-- conversation tree walk (`mapping` + `current_node`), skipping hidden/tool-only/thinking nodes
-- canvas replay: every `canmore.create_textdoc` / `canmore.update_textdoc` replayed through a Python-regex engine (DOTALL, `re.Match.expand`, `(?P<name>)` groups) to rebuild each version; hand-edited versions marked unavailable
-- citations: `content_references` markers, old `【n†(title)】` footnotes, sources lists, charts → tables, writing blocks
-- files: `metadata.attachments` → `/files/download/{id}` (with `post_id` retry); `sandbox:/mnt/data/...` → `/conversation/{id}/interpreter/download`
-- expired files are reported (`N files/images expired`), rendered as `[image no longer available]`
-- deletes retry on 429 honoring `Retry-After` and pace at 500 ms
+Chat listing reads all conversations, including chats that live only in
+projects. Delete sends the same soft-delete the ChatGPT UI sends, after a
+two-click confirm, and retries when the server rate-limits.
 
-## Repo layout
+## Claude
 
-- `manifest.json` — MV3, host permissions for the three sites only
-- `content.js` — dispatcher: picks the provider by hostname, routes popup messages
-- `providers/chatgpt.js` — backend-api client, canvas/citation engines, zip builder
-- `providers/claude.js` — claude.ai org-scoped API client (ported from claude-chat-manager)
-- `providers/gemini.js` — DOM scraper with lazy-load walker
-- `popup.html/js` — chat list UI; hides unsupported controls per site
-- `test/` — `node test/run.cjs` runs the canvas/citation/zip engine against real conversation fixtures from the upstream exporter's test suite
+Listing and export use the org-scoped internal API. Export renders the full
+conversation tree with message text from content blocks. Delete is a
+two-click confirm and soft-deletes via the API.
+
+## Gemini
+
+Gemini has no list API. The first load opens the chat-search dialog for about
+two seconds. The dialog issues one signed search request. The provider reuses
+that signature to run all further searches as background HTTP calls. One load
+lists all chats in about ten seconds. A later load skips the dialog when the
+page still holds a valid signature.
+
+Export scrapes the rendered page. The provider scrolls the thread until the
+message count stops growing, then reads each user query and reply. Code blocks
+keep their language. Batch export opens each chat in turn and joins the
+results into one file.
+
+## Repository layout
+
+| Path | Contents |
+| ---- | -------- |
+| `manifest.json` | MV3 manifest; host permissions for the three sites only |
+| `content.js` | Picks the provider by hostname; routes popup messages |
+| `providers/chatgpt.js` | ChatGPT API client, canvas replay, citations, zip builder |
+| `providers/claude.js` | Claude API client |
+| `providers/gemini.js` | Gemini scraper and search-signature listing |
+| `popup.js`, `popup.html` | Popup UI |
+| `test/` | Test suite and fixtures |
 
 ## Tests
 
-```
+```bash
 node test/run.cjs
 ```
 
-32 assertions: canvas regex engine (against upstream's own cases), replay on real fixtures, branch extraction, citations, footnotes, zip integrity.
+32 assertions cover the canvas regex engine, canvas replay on real fixtures,
+branch extraction, citation transforms, and zip integrity.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the permission list, the reporting
+address, and the scope.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credits
 
-- ChatGPT API knowledge and canvas/citation engines ported from [pionxzh/chatgpt-exporter](https://github.com/pionxzh/chatgpt-exporter) (MIT)
-- Gemini DOM approach informed by [revivalstack/ai-chat-exporter](https://github.com/revivalstack/ai-chat-exporter) (MIT)
-- Claude provider evolved from the claude-chat-manager extension
+- ChatGPT API knowledge and the canvas and citation engines come from
+  [pionxzh/chatgpt-exporter](https://github.com/pionxzh/chatgpt-exporter) (MIT).
+- The Gemini DOM approach follows
+  [revivalstack/ai-chat-exporter](https://github.com/revivalstack/ai-chat-exporter) (MIT).
+- The Claude provider grew from the claude-chat-manager extension.
 
 ## License
 
-MIT
+Hippocratic License 3.0. See [LICENSE](LICENSE).
