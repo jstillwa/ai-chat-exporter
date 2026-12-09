@@ -27,7 +27,8 @@ function createGeminiProvider() {
     if (sidebar && sidebar.textContent.trim()) return sidebar.textContent.trim()
     const topbar = document.querySelector(TOPBAR_ACTIVE_CHAT_SELECTOR)
     if (topbar && topbar.textContent.trim()) return topbar.textContent.trim()
-    let t = document.title.replace(/^Gemini - /, '').trim()
+    // document.title is "<chat title> - Google Gemini" on a conversation page
+    let t = document.title.replace(/\s*-\s*Google Gemini\s*$/i, '').replace(/^Gemini\s*-\s*/, '').trim()
     return t || 'chat'
   }
 
@@ -47,17 +48,34 @@ function createGeminiProvider() {
       if (!contentEl) continue
       messages.push({
         author,
-        text: contentEl.innerText.replace(/^you said\s+/i, '').trim(),
+        text: contentToMarkdown(contentEl),
       })
     }
     return messages
   }
 
+  // message HTML -> markdown. Code blocks become fenced blocks with their
+  // language; everything else keeps innerText (Gemini renders markdown as HTML,
+  // so headings/lists/tables survive as text).
+  function contentToMarkdown(el) {
+    const clone = el.cloneNode(true)
+    for (const cb of clone.querySelectorAll('code-block')) {
+      const lang = cb.querySelector('.code-block-decoration span, .code-block-language')?.textContent?.trim() || ''
+      const code = cb.querySelector('pre')?.innerText ?? cb.innerText
+      const fence = '`'.repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map(r => r[0].length + 1)))
+      const holder = document.createElement('div')
+      holder.textContent = `${fence}${lang}\n${code}${fence}`
+      cb.replaceWith(holder)
+    }
+    return clone.innerText.replace(/^you said\s+/i, '').trim()
+  }
+
   // Scroll to the top in bursts so Gemini lazy-loads older messages, until the
   // message count stops growing. Bounded so it can never hang forever.
   async function loadFullHistory(report) {
-    const scroller = document.querySelector('chat-window')?.shadowRoot?.querySelector('scroll-container')
-      || document.querySelector('.chat-window-container')
+    // verified live: the thread scrolls inside .chat-history-scroll-container
+    const scroller = document.querySelector('.chat-history-scroll-container')
+      || document.querySelector('chat-window')?.shadowRoot?.querySelector('scroll-container')
       || document.scrollingElement
     if (!scroller) return
 
