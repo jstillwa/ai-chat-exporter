@@ -132,8 +132,11 @@ async function loadChats(withProjects = false) {
   showStatus(withProjects ? 'Loading with projects…' : 'Loading…')
   const action = PROVIDER === 'gemini' ? 'getChats' : (withProjects ? 'loadAllWithProjects' : 'getChats')
   const resp = await send({ action, refresh: true })
+  const progressListener = msg => { if (msg.action === 'progress') showStatus(msg.done) }
+  chrome.runtime.onMessage.addListener(progressListener)
   busy = false
   updateToolbar()
+  chrome.runtime.onMessage.removeListener(progressListener)
   if (resp.error) {
     chatListEl.innerHTML = `<div class="error-state">Could not list chats: ${escapeHtml(resp.error)}<br/>Log in and reopen.</div>`
     showStatus('Failed', true)
@@ -141,12 +144,12 @@ async function loadChats(withProjects = false) {
   }
 
   if (resp.domOnly) {
-    // Gemini: no listing API — offer the currently open conversation
+    // provider without listing: offer the currently open conversation
     const title = resp.title || 'Current conversation'
     const id = resp.currentChatId
     allChats = id ? [{ id, title, updated: null, current: true }] : []
     renderList()
-    showStatus(id ? 'Gemini: exports the open conversation' : 'Open a Gemini conversation first')
+    showStatus(id ? 'Exports the open conversation' : 'Open a conversation first')
     return
   }
 
@@ -244,7 +247,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
   const note = $('cap-note')
   if (note) note.textContent = site === 'chatgpt' ? 'canvas · images · uploads · sandbox files'
     : site === 'claude' ? 'full conversation trees'
-    : 'current conversation, DOM scrape'
+    : 'search-probe listing · batch export'
   if (!site) {
     chatListEl.innerHTML = `<div class="error-state">Open <a href="https://chatgpt.com" target="_blank">ChatGPT</a>, <a href="https://claude.ai" target="_blank">Claude</a> or <a href="https://gemini.google.com" target="_blank">Gemini</a> first.</div>`
     return

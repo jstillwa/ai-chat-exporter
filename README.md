@@ -13,14 +13,14 @@ One popup, auto-detected per site. No credentials stored: everything runs same-o
 
 | | ChatGPT | Claude | Gemini |
 |---|---|---|---|
-| list all chats | ✅ (+ hidden project chats) | ✅ | — (current chat only) |
+| list all chats | ✅ (+ hidden project chats) | ✅ | ✅ (search-probe harvest) |
 | export `.md` | ✅ full tree, thinking blocks, citations, sources | ✅ full tree | ✅ DOM scrape |
 | export `.json` | ✅ raw backend JSON | ✅ raw JSON | ✅ structured |
 | artifacts | ✅ every canvas version replayed (regex engine), images, uploads, sandbox files | — (text blocks) | — (page text) |
 | delete | ✅ soft delete, 2-click confirm, 429 retry | ✅ | — |
 | list cache | ✅ 5 min, busted on delete/reload | ✅ 5 min | ✅ 5 min (scraped chat) |
 
-Gemini has no internal REST API: messages live in `<user-query>`/`<model-response>` elements and older messages lazy-load on scroll. The provider scrolls to the top in bounded bursts until the message count stops growing, then scrapes. Export the conversation currently open in the tab.
+Gemini has no internal REST API. Listing drives the "Search chats" dialog: each probe query makes the app issue a signed `GEMINI_WEB_GRAPHQL/executeQuery` (searchHistory, pageSize 50, capped per query), which the provider refetches to harvest `{id, title, timestamp}` — empty + letter probes merge until coverage stops growing (found 56-70 chats live). Exporting a conversation soft-navigates to `/app/<id>`, scrolls the `.chat-history-scroll-container` in bounded bursts until the message count stops growing, then scrapes `user-query`/`model-response` elements; `code-block`s become fenced markdown with their language. The currently open chat skips navigation. All verified live against a signed-in session.
 
 ## ChatGPT specifics (the deep one)
 

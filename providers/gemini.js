@@ -16,6 +16,84 @@ function createGeminiProvider() {
   const CHAT_CACHE_MS = 5 * 60 * 1000
   let _chatCache = { at: 0, data: null }
 
+  // conversation-list cache (search-probing is slow: ~2s per query)
+  const LIST_CACHE_MS = 5 * 60 * 1000
+  let _listCache = { at: 0, items: [] }
+
+  // ---- conversation listing via the search dialog --------------------------
+  //
+  // Gemini has no list REST API. The "Search chats" dialog issues a signed
+  // GraphQL query (GEMINI_WEB_GRAPHQL/executeQuery, searchHistory with
+  // pageSize 50, results capped per query). We drive that input with a set
+  // of probe queries (empty + each letter), refetch each signed URL, and
+  // merge conversationIds. Verified live: empty+vowels found 70 chats.
+
+  async function searchProbe(input, q) {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(input, q)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await new Promise(r => setTimeout(r, 2200))
+    const urls = performance.getEntriesByType('resource').map(r => r.name).
+      filter(u => u.includes('/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery'))
+    if (!urls.length) return []
+    // refetch the signed URL: same-origin, same credentials, no signature forging
+    const r = await fetch(urls[urls.length - 1], { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+    if (!r.ok) return []
+    const body = await r.text()
+    let data
+    try { data = JSON.parse(body)[0]?.data?.viewer?.rpcs?.searchHistory } catch { return [] }
+    return (data?.historySnippets || []).map(s => ({
+      id: s.conversation.conversationId,
+      title: s.conversation.title,
+      ts: s.snippets?.[0]?.timestamp || null,
+    }))
+  }
+
+  async function openSearchDialog() {
+    // close if a stale dialog is open, then reopen fresh
+    const close = [...document.querySelectorAll('button')].find(b => /close/i.test(b.getAttribute('aria-label') || ''))
+    if (document.querySelector('input[type="search"]')) return document.querySelector('input[type="search"]')
+    const btn = [...document.querySelectorAll('button')].
+      find(b => b.getAttribute('aria-label') === 'Search chats')
+    if (!btn) throw new Error('Search chats button not found — open gemini.google.com/app first')
+    btn.click()
+    for (let i = 0; i < 10; i++) {
+      await new Promise(r => setTimeout(r, 400))
+      const input = document.querySelector('input[type="search"]')
+      if (input) return input
+    }
+    throw new Error('search dialog did not open')
+  }
+
+  async function listChats(max = 1000, refresh = false, report) {
+    if (!refresh && Date.now() - _listCache.at < LIST_CACHE_MS && _listCache.items.length) {
+      return _listCache.items
+    }
+    const input = await openSearchDialog()
+    const seen = new Map()
+    // empty query lists recents; each letter widens coverage. Stop early once
+    // a full probe round adds nothing new (most accounts converge after ~6).
+    const probes = ['', ...'abcdefghijklmnopqrstuvwxyz']
+    let prevSize = 0
+    let staleRounds = 0
+    for (const q of probes) {
+      if (seen.size >= max) break
+      if (staleRounds >= 3) break
+      report?.(`searching: ${seen.size} chats found (${q === '' ? 'recent' : JSON.stringify(q)})`)
+      for (const hit of await searchProbe(input, q)) {
+        if (!seen.has(hit.id)) seen.set(hit.id, hit)
+      }
+      if (seen.size === prevSize) staleRounds++
+      else staleRounds = 0
+      prevSize = seen.size
+    }
+    // close the dialog: click the search button again (toggle) or Escape
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, which: 27, bubbles: true }))
+    const items = [...seen.values()].slice(0, max)
+    _listCache = { at: Date.now(), items }
+    return items
+  }
+
   function getChatIdFromUrl() {
     // /app/<hex id> — the conversation id is the path segment
     const m = window.location.pathname.match(/^\/app\/([0-9a-f]+)/)
@@ -136,42 +214,92 @@ function createGeminiProvider() {
     setTimeout(() => URL.revokeObjectURL(url), 4000)
   }
 
+  function normalizeChatId(id) {
+    // list ids are 'c_<hex>', the URL carries the bare hex — same conversation
+    return String(id || '').replace(/^c_/, '')
+  }
+
   async function exportChats(ids, opts, report) {
-    // Gemini can only export the conversation currently open in the tab.
     const currentId = getChatIdFromUrl()
-    if (!currentId) {
+    if (!currentId && ids.length === 1) {
       return { results: [{ id: ids[0] || '', ok: false, error: 'No Gemini conversation open — open a chat, then export' }], exported: 0 }
     }
-    if (ids.length > 1 || (ids[0] && ids[0] !== currentId)) {
-      return { results: [{ id: ids[0], ok: false, error: 'Gemini exports the currently open conversation only' }], exported: 0 }
-    }
 
-    const useCache = Date.now() - _chatCache.at < CHAT_CACHE_MS && _chatCache.data
-    if (!useCache) {
-      await loadFullHistory(report)
-      const messages = extractMessages()
-      if (!messages.length) {
-        return { results: [{ id: currentId, ok: false, error: 'No messages found on the page' }], exported: 0 }
+    const results = []
+    const convos = []
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]
+      try {
+        if (normalizeChatId(id) === currentId) {
+          // already loaded in this tab
+          await loadFullHistory(msg => report?.(`chat ${i + 1}/${ids.length}: ${msg}`))
+          const messages = extractMessages()
+          if (!messages.length) throw new Error('No messages found on the page')
+          _chatCache = { at: Date.now(), data: { title: getActiveTitle(), messages } }
+          convos.push({ id, ..._chatCache.data })
+          results.push({ id, ok: true })
+          continue
+        }
+        // navigate to the conversation, wait for its messages to render
+        report?.(`chat ${i + 1}/${ids.length}: opening`)
+        history.pushState({}, '', `/app/${normalizeChatId(id)}`)
+        window.dispatchEvent(new PopStateEvent('popstate'))
+        await new Promise(r => setTimeout(r, 2500))
+        let loaded = 0
+        for (let t = 0; t < 12; t++) {
+          loaded = document.querySelectorAll('user-query, model-response').length
+          if (loaded > 0) break
+          await new Promise(r => setTimeout(r, 1000))
+        }
+        if (!loaded) {
+          // soft navigation failed; fall back to a hard navigation
+          location.href = `/app/${normalizeChatId(id)}`
+          throw new Error('navigation in progress — re-run export for this chat')
+        }
+        await loadFullHistory(msg => report?.(`chat ${i + 1}/${ids.length}: ${msg}`))
+        const messages = extractMessages()
+        if (!messages.length) throw new Error('No messages found')
+        const title = getActiveTitle()
+        convos.push({ id, title, messages })
+        results.push({ id, ok: true })
+      } catch (e) {
+        results.push({ id, ok: false, error: String(e.message || e) })
       }
-      _chatCache = { at: Date.now(), data: { title: getActiveTitle(), messages } }
     }
 
-    const { title, messages } = _chatCache.data
-    const name = sanitizeFilename(title)
-    if (opts.format === 'json') {
-      triggerDownload(name + '.json', JSON.stringify({ title, id: currentId, messages }, null, 2), 'application/json')
-    } else {
-      triggerDownload(name + '.md', messagesToMarkdown(title, messages), 'text/markdown')
+    if (!convos.length) return { results, exported: 0 }
+
+    const stamp = new Date().toISOString().slice(0, 10)
+    if (convos.length === 1) {
+      const { title, messages } = convos[0]
+      const name = sanitizeFilename(title)
+      if (opts.format === 'json') {
+        triggerDownload(name + '.json', JSON.stringify(convos[0], null, 2), 'application/json')
+      } else {
+        triggerDownload(name + '.md', messagesToMarkdown(title, messages), 'text/markdown')
+      }
+      return { results, exported: 1 }
     }
-    return { results: [{ id: currentId, ok: true }], exported: 1 }
+
+    // batch: all conversations in one markdown with separators, or a JSON array
+    if (opts.format === 'json') {
+      triggerDownload(`gemini-chats-${stamp}.json`, JSON.stringify(convos, null, 2), 'application/json')
+    } else {
+      const md = convos.map(c => messagesToMarkdown(c.title, c.messages)).join('\n\n---\n\n')
+      triggerDownload(`gemini-chats-${stamp}.md`, md, 'text/markdown')
+    }
+    return { results, exported: convos.length }
   }
 
   return {
-    listChats: null,               // no listing API; popup shows current chat
+    listChats: async (max, refresh, report) => {
+      const items = await listChats(max, refresh, report)
+      return items.map(c => ({ id: c.id, title: c.title, updated: c.ts, created: null }))
+    },
     listAllWithProjects: null,
     exportChats,
     deleteChats: null,             // no delete API
     currentChatId: getChatIdFromUrl,
-    domOnly: true,
+    domOnly: false,
   }
 }

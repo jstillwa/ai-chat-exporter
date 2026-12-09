@@ -47,7 +47,8 @@ if (!window.__aiExporterReady) {
           if (!provider.listChats) {
             sendResponse({ domOnly: true, items: [], currentChatId: provider.currentChatId?.() || null, title: document.title })
           } else {
-            const items = await provider.listChats(request.max || 5000, request.refresh === true)
+            const report = msg => { try { chrome.runtime.sendMessage({ action: 'progress', done: msg }) } catch { /* popup closed */ } }
+            const items = await provider.listChats(request.max || 5000, request.refresh === true, report)
             sendResponse({ items: items.map(normalizeChatItem), currentChatId: provider.currentChatId?.() || null })
           }
         } else if (request.action === 'loadAllWithProjects') {
