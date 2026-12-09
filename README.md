@@ -3,9 +3,9 @@
 Chrome extension (MV3). Export and manage chats from ChatGPT, Claude, and
 Gemini. One popup detects the open site and shows that site's chats.
 
-![ChatGPT popup](docs/screenshots/popup-chatgpt.png)
-![Claude popup](docs/screenshots/popup-claude.png)
-![Gemini popup](docs/screenshots/popup-gemini.png)
+One view, three sites. The popup adapts to whichever site is open:
+
+![One view, three sites](docs/screenshots/hero-popups.png)
 
 ## Install
 
