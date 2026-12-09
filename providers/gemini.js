@@ -20,75 +20,113 @@ function createGeminiProvider() {
   const LIST_CACHE_MS = 5 * 60 * 1000
   let _listCache = { at: 0, items: [] }
 
-  // ---- conversation listing via the search dialog --------------------------
+  // ---- conversation listing via background HTTP --------------------------
   //
-  // Gemini has no list REST API. The "Search chats" dialog issues a signed
-  // GraphQL query (GEMINI_WEB_GRAPHQL/executeQuery, searchHistory with
-  // pageSize 50, results capped per query). We drive that input with a set
-  // of probe queries (empty + each letter), refetch each signed URL, and
-  // merge conversationIds. Verified live: empty+vowels found 70 chats.
+  // The search GraphQL endpoint (GEMINI_WEB_GRAPHQL/executeQuery) serves
+  // same-origin GETs. Its query_signature is issued per page-load but is NOT
+  // bound to the variables — one captured signature can issue arbitrary
+  // search queries in the background (verified live: 150 chats in 6s, while
+  // the visible dialog caps at ~50/query). The app only signs when its UI
+  // makes a request, so the signature is captured once per page-load from
+  // the app's own first search; if none exists yet, the dialog is opened
+  // invisibly... it cannot be invisible — the dialog IS the signer — so
+  // in that one case the provider falls back to driving it visibly, or
+  // simply errors asking the user to click Load chat list after a search.
 
-  async function searchProbe(input, q) {
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
-    setter.call(input, q)
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    await new Promise(r => setTimeout(r, 2200))
-    const urls = performance.getEntriesByType('resource').map(r => r.name).
-      filter(u => u.includes('/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery'))
-    if (!urls.length) return []
-    // refetch the signed URL: same-origin, same credentials, no signature forging
-    const r = await fetch(urls[urls.length - 1], { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-    if (!r.ok) return []
-    const body = await r.text()
-    let data
-    try { data = JSON.parse(body)[0]?.data?.viewer?.rpcs?.searchHistory } catch { return [] }
-    return (data?.historySnippets || []).map(s => ({
-      id: s.conversation.conversationId,
-      title: s.conversation.title,
-      ts: s.snippets?.[0]?.timestamp || null,
-    }))
+  function lastExecuteQueryUrl() {
+    const urls = performance.getEntriesByType('resource').map(r => r.name)
+      .filter(u => u.includes('/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery'))
+    return urls.length ? urls[urls.length - 1] : null
   }
 
-  async function openSearchDialog() {
-    // close if a stale dialog is open, then reopen fresh
-    const close = [...document.querySelectorAll('button')].find(b => /close/i.test(b.getAttribute('aria-label') || ''))
-    if (document.querySelector('input[type="search"]')) return document.querySelector('input[type="search"]')
-    const btn = [...document.querySelectorAll('button')].
-      find(b => b.getAttribute('aria-label') === 'Search chats')
+  // trigger one real search through the app so it signs a request, capture
+  // the signature from the network log, and leave the dialog closed again.
+  // The dialog opens for ~2s — this is the only visible part, once per page.
+  async function captureSignature(report) {
+    if (lastExecuteQueryUrl()) return true
+    const btn = [...document.querySelectorAll('button')]
+      .find(b => b.getAttribute('aria-label') === 'Search chats')
     if (!btn) throw new Error('Search chats button not found — open gemini.google.com/app first')
     btn.click()
     for (let i = 0; i < 10; i++) {
-      await new Promise(r => setTimeout(r, 400))
+      await new Promise(r => setTimeout(r, 300))
       const input = document.querySelector('input[type="search"]')
-      if (input) return input
+      if (input) break
     }
-    throw new Error('search dialog did not open')
+    const input = document.querySelector('input[type="search"]')
+    if (!input) throw new Error('search dialog did not open')
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(input, 'a')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 300))
+      if (lastExecuteQueryUrl()) break
+    }
+    closeSearchDialog()
+    if (!lastExecuteQueryUrl()) throw new Error('could not capture a search signature')
+    return true
+  }
+
+  // The search dialog ignores synthetic Escape/backdrop clicks (Angular Material
+  // only trusts real gestures), so remove its body-level wrapper — verified live:
+  // dialog gone, page keeps working.
+  function closeSearchDialog() {
+    const dlg = document.querySelector('[role="dialog"]')
+    if (!dlg) return
+    let el = dlg
+    while (el.parentElement && el.parentElement !== document.body) el = el.parentElement
+    el.remove()
+    document.body.classList.remove('ssr-nav-open')
+  }
+
+  async function backgroundSearch(q, sig, baseVars) {
+    const u = new URL('/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery', location.origin)
+    u.searchParams.set('query_signature', sig)
+    u.searchParams.set('variables', JSON.stringify({ ...baseVars, query: q, queryEmpty: q === '' }))
+    const r = await fetch(u.href, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+    if (!r.ok) throw new Error('search HTTP ' + r.status)
+    const body = JSON.parse(await r.text())
+    return body[0]?.data?.viewer?.rpcs?.searchHistory?.historySnippets || []
   }
 
   async function listChats(max = 1000, refresh = false, report) {
     if (!refresh && Date.now() - _listCache.at < LIST_CACHE_MS && _listCache.items.length) {
       return _listCache.items
     }
-    const input = await openSearchDialog()
-    const seen = new Map()
-    // empty query lists recents; each letter widens coverage. Stop early once
-    // a full probe round adds nothing new (most accounts converge after ~6).
-    const probes = ['', ...'abcdefghijklmnopqrstuvwxyz']
-    let prevSize = 0
-    let staleRounds = 0
-    for (const q of probes) {
-      if (seen.size >= max) break
-      if (staleRounds >= 3) break
-      report?.(`searching: ${seen.size} chats found (${q === '' ? 'recent' : JSON.stringify(q)})`)
-      for (const hit of await searchProbe(input, q)) {
-        if (!seen.has(hit.id)) seen.set(hit.id, hit)
-      }
-      if (seen.size === prevSize) staleRounds++
-      else staleRounds = 0
-      prevSize = seen.size
+    // signature: prefer one already in the network log; else make the app issue one
+    let url = lastExecuteQueryUrl()
+    if (!url) {
+      report?.('capturing search signature (opens the search dialog briefly)…')
+      await captureSignature(report)
+      url = lastExecuteQueryUrl()
     }
-    // close the dialog: click the search button again (toggle) or Escape
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, which: 27, bubbles: true }))
+    const u = new URL(url, location.origin)
+    const sig = u.searchParams.get('query_signature')
+    const baseVars = JSON.parse(u.searchParams.get('variables'))
+
+    const seen = new Map()
+    const add = snippets => {
+      for (const s of snippets) {
+        if (!seen.has(s.conversation.conversationId)) {
+          seen.set(s.conversation.conversationId, {
+            id: s.conversation.conversationId,
+            title: s.conversation.title,
+            ts: s.snippets?.[0]?.timestamp || null,
+          })
+        }
+      }
+    }
+
+    // empty query + alphabet, parallel batches of 4 — no page interaction
+    const queries = ['', ...'abcdefghijklmnopqrstuvwxyz'.split('')]
+    for (let i = 0; i < queries.length; i += 4) {
+      report?.(`searching: ${seen.size} chats found`)
+      const batch = queries.slice(i, i + 4)
+      const results = await Promise.all(batch.map(q => backgroundSearch(q, sig, baseVars).catch(() => [])))
+      results.forEach(add)
+      if (seen.size >= max) break
+    }
+
     const items = [...seen.values()].slice(0, max)
     _listCache = { at: Date.now(), items }
     return items

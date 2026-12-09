@@ -257,7 +257,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
     // Gemini listing types probe letters into the visible chat-search dialog
     // (the only way to harvest the chat list) — startling if unexpected, so
     // it only runs when asked, never on popup open.
-    chatListEl.innerHTML = `<div class="empty-state">Gemini lists chats by probing the site's own chat-search — it types letters into the search dialog on the page for ~10–30s.<br/><br/><button class="tb-btn" id="load-list-btn" style="font-size:12px;padding:6px 14px">Load chat list</button></div>`
+    chatListEl.innerHTML = `<div class="empty-state">Gemini has no list API — the first load opens the chat-search dialog for ~2s to capture a request signature, then finishes via background HTTP (~5–10s).<br/><br/><button class="tb-btn" id="load-list-btn" style="font-size:12px;padding:6px 14px">Load chat list</button></div>`
     $('load-list-btn').addEventListener('click', () => loadChats())
     showStatus('')
     updateToolbar()
