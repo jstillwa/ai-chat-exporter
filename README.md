@@ -100,4 +100,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Hippocratic License 3.0. See [LICENSE](LICENSE).
+Hippocratic License 3.0. See [LICENSE.md](LICENSE.md).
